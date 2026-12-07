@@ -21,7 +21,10 @@ syntax) that the build step compiles into #defines:
 
 from __future__ import annotations
 
+import os
+import stat
 import tomllib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +32,7 @@ from .meta import COMMON_COLORS, COMMON_PARAMS, MetaError, Shader
 from .paths import data_root, user_preset_dir
 
 _SHADER_KEYS = {k.lower() for k in COMMON_PARAMS}
+MAX_PRESET_BYTES = 65_536
 
 
 @dataclass
@@ -61,28 +65,77 @@ def parse_preset(text: str, path: Path | None = None) -> PresetFile:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise MetaError(f"{where}: invalid TOML: {e}") from e
-    sh = data.get("shader") or {}
-    name = sh.get("name")
-    if not name:
+    extra = set(data) - {"shader", "params", "colors"}
+    if extra:
+        raise MetaError(f"{where}: unknown table or key '{sorted(extra)[0]}'")
+
+    def table(key: str) -> dict:
+        section = data.get(key, {})
+        if not isinstance(section, dict):
+            raise MetaError(f"{where}: [{key}] must be a table")
+        return section
+
+    def identifier(sh: dict, key: str, default: str | None = None) -> str | None:
+        val = sh.get(key, default)
+        if val is None and key == "palette":
+            return None
+        if not isinstance(val, str) or not val.strip():
+            raise MetaError(f"{where}: [shader] {key} must be a non-empty string")
+        return val
+
+    sh = table("shader")
+    if "name" not in sh:
         raise MetaError(f"{where}: [shader] name is required")
-    pf = PresetFile(shader=name, base=sh.get("base", "balanced"), palette=sh.get("palette"), path=path)
+    pf = PresetFile(shader=identifier(sh, "name"), base=identifier(sh, "base", "balanced"),
+                    palette=identifier(sh, "palette"), path=path)
     for k, v in sh.items():
         if k in ("name", "base", "palette"):
             continue
         if k not in _SHADER_KEYS:
             raise MetaError(f"{where}: unknown [shader] key '{k}'")
         pf.overrides[k.upper()] = v
-    for k, v in (data.get("colors") or {}).items():
-        if k.upper() not in COMMON_COLORS:
+    for k, v in table("colors").items():
+        color = k.upper()
+        if color not in COMMON_COLORS:
             raise MetaError(f"{where}: unknown colour '{k}'")
-        pf.overrides[k.upper()] = str(v)
-    for k, v in (data.get("params") or {}).items():
-        pf.overrides[k.upper()] = v
+        if color in pf.overrides:
+            raise MetaError(f"{where}: duplicate colour '{k}'")
+        pf.overrides[color] = v
+    for k, v in table("params").items():
+        key = k.upper()
+        if key in COMMON_PARAMS or key in COMMON_COLORS:
+            raise MetaError(f"{where}: {k} belongs in [shader] or [colors], not [params]")
+        if key in pf.overrides:
+            raise MetaError(f"{where}: duplicate parameter '{k}'")
+        pf.overrides[key] = v
     return pf
 
 
 def load_preset_file(path: Path) -> PresetFile:
-    return parse_preset(path.read_text(encoding="utf-8"), path)
+    try:
+        with ExitStack() as stack:
+            # Pin the inode before opening for data on Linux. On other POSIX
+            # systems, use a nonblocking/no-terminal open and verify its inode.
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+            if hasattr(os, "O_PATH") and Path("/proc/self/fd").is_dir():
+                inode = os.open(path, os.O_PATH)
+                stack.callback(os.close, inode)
+                if not stat.S_ISREG(os.fstat(inode).st_mode):
+                    raise MetaError(f"{path}: preset file is missing or is not a regular file")
+                stream = stack.enter_context(open(f"/proc/self/fd/{inode}", "rb"))
+            else:
+                if not path.is_file():
+                    raise MetaError(f"{path}: preset file is missing or is not a regular file")
+                stream = stack.enter_context(open(path, "rb", opener=lambda name, _: os.open(name, flags)))
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise MetaError(f"{path}: preset file is missing or is not a regular file")
+            raw = stream.read(MAX_PRESET_BYTES + 1)
+        if len(raw) > MAX_PRESET_BYTES:
+            raise MetaError(f"{path}: preset exceeds {MAX_PRESET_BYTES} bytes")
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError) as e:
+        raise MetaError(f"{path}: cannot read preset TOML: {e}") from e
+    return parse_preset(text, path)
 
 
 def user_presets() -> dict[str, PresetFile]:

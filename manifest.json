@@ -67,7 +67,7 @@
       "default": 0,
       "min": 0,
       "max": 1,
-      "description": "Slow all motion to 20%",
+      "description": "Scale the shared motion helper to 20%",
       "common": true
     },
     {
@@ -76,7 +76,7 @@
       "default": 0,
       "min": 0,
       "max": 1,
-      "description": "Attenuate flashes and strobing to 20%",
+      "description": "Scale the shared flash helper to 20%",
       "common": true
     },
     {

@@ -4,6 +4,7 @@ import stat
 import pytest
 
 from ghostfx import ghostty
+from ghostfx.cli import main
 
 BASE = "font-size = 13\ntheme = dark\n"
 
@@ -71,3 +72,172 @@ def test_read_state(sandbox):
     cfg.write_text(ghostty.plan_apply(BASE + "custom-shader = /x.glsl\n", ["/s/a.glsl"], chain=True))
     st = ghostty.read_state(cfg)
     assert st.managed_shaders == ["/s/a.glsl"] and st.foreign_shaders == ["/x.glsl"]
+
+def test_rollback_restores_crlf_bytes(sandbox):
+    _, cfg = sandbox
+    original = b"# config\r\nfont-size = 13\r\n# no final newline"
+    cfg.write_bytes(original)
+    ghostty.write_config(cfg, "changed\n")
+    assert main(["rollback", "--no-reload"]) == 0
+    assert cfg.read_bytes() == original
+
+
+def test_default_rollback_only_targets_selected_config(sandbox, tmp_path):
+    _, cfg = sandbox
+    alternate = tmp_path / "zz-other-config"
+    cfg.write_text("font-size = 13\n")
+    alternate.write_text("font-size = 14\n")
+    ghostty.write_config(cfg, "font-size = 15\n")
+    ghostty.write_config(alternate, "font-size = 16\n")
+    assert main(["rollback", "--no-reload"]) == 0
+    assert cfg.read_text() == "font-size = 13\n"
+    assert alternate.read_text() == "font-size = 16\n"
+
+
+def test_explicit_rollback_of_relative_origin_from_other_directory(sandbox, tmp_path, monkeypatch):
+    _, cfg = sandbox
+    cfg.write_text(BASE)
+    monkeypatch.chdir(cfg.parent)
+    backup = ghostty.write_config(cfg.relative_to(cfg.parent), "font-size = 15\n")
+    assert backup
+    monkeypatch.chdir(tmp_path)
+    sentinel = tmp_path / cfg.name
+    sentinel.write_text("untouched\n")
+    assert main(["rollback", "--no-reload", str(backup)]) == 0
+    assert cfg.read_text() == BASE
+    assert sentinel.read_text() == "untouched\n"
+
+def test_default_rollback_does_not_guess_legacy_target(sandbox, capsys):
+    home, cfg = sandbox
+    cfg.write_text("keep\n")
+    backup = home / "backups" / "config.20260101-000000-000000"
+    backup.parent.mkdir(parents=True)
+    backup.write_text(BASE)
+    assert main(["rollback", "--no-reload"]) == 1
+    assert "no GhostFX backups recorded for" in capsys.readouterr().err
+    assert cfg.read_text() == "keep\n"
+    # Explicit metadata-less backups still restore the selected config.
+    assert main(["rollback", "--no-reload", str(backup)]) == 0
+    assert cfg.read_text() == BASE
+
+
+def test_explicit_rollback_refuses_relative_legacy_sidecar(sandbox, capsys):
+    _, cfg = sandbox
+    cfg.write_text(BASE)
+    backup = ghostty.write_config(cfg, "keep\n")
+    assert backup
+    backup.with_name(backup.name + ".origin").write_text("other-file")
+    assert main(["rollback", "--no-reload", str(backup)]) == 1
+    assert "invalid or relative origin" in capsys.readouterr().err
+    assert cfg.read_text() == "keep\n"
+
+def test_rollback_respects_cli_config_option(sandbox, tmp_path):
+    _, cfg = sandbox
+    cfg.write_text("keep\n")
+    alternate = tmp_path / "alternate"
+    alternate.write_text(BASE)
+    ghostty.write_config(alternate, "replace\n")
+    assert main(["rollback", "--no-reload", "--config", str(alternate)]) == 0
+    assert cfg.read_text() == "keep\n"
+    assert alternate.read_text() == BASE
+
+
+@pytest.mark.parametrize("replacement", [b"new bytes\n", b"initial\n", None])
+def test_write_refuses_intervening_replacement_even_with_same_bytes(sandbox, replacement):
+    home, cfg = sandbox
+    cfg.write_bytes(b"initial\n")
+    snapshot = ghostty.config_snapshot(cfg)
+    if replacement is None:
+        cfg.unlink()
+    else:
+        pending = cfg.with_name("external")
+        pending.write_bytes(replacement)
+        pending.replace(cfg)
+    called = []
+    with pytest.raises(ghostty.ConfigError, match="changed after preparation"):
+        ghostty.write_config(cfg, "stale\n", expected=snapshot, before_write=lambda: called.append(True))
+    assert called == [] and not home.exists()
+    assert (cfg.read_bytes() if cfg.exists() else None) == replacement
+
+
+def test_final_guard_refuses_external_write_during_backup(sandbox, monkeypatch):
+    home, cfg = sandbox
+    cfg.write_text("old\n")
+    original = ghostty.backup
+
+    def external_write(path, snapshot):
+        receipt = original(path, snapshot)
+        path.write_text("external edit\n")
+        return receipt
+
+    monkeypatch.setattr(ghostty, "backup", external_write)
+    with pytest.raises(ghostty.ConfigError, match="changed after preparation"):
+        ghostty.write_config(cfg, "stale\n")
+    assert cfg.read_text() == "external edit\n"
+    assert list((home / "backups").iterdir()) == []
+
+
+def test_rollback_refuses_external_write_while_loading_backup(sandbox, monkeypatch):
+    home, cfg = sandbox
+    cfg.write_bytes(b"old\r\n")
+    receipt = ghostty.write_config(cfg, "new\n")
+    original = ghostty.config_snapshot
+
+    def external_edit(path):
+        data = original(path)
+        if path == receipt:
+            cfg.write_bytes(b"external edit\r\n")
+        return data
+
+    monkeypatch.setattr(ghostty, "config_snapshot", external_edit)
+    with pytest.raises(ghostty.ConfigError, match="changed after preparation"):
+        ghostty.rollback(receipt, config_path=cfg)
+    assert cfg.read_bytes() == b"external edit\r\n"
+    assert len(list((home / "backups").glob("*.origin"))) == 1
+
+
+def test_absent_config_publication_cannot_overwrite_late_creation(sandbox, monkeypatch):
+    _, cfg = sandbox
+    link = ghostty.os.link
+
+    def external_create(source, destination):
+        destination.write_bytes(b"external new file\n")
+        return link(source, destination)
+
+    monkeypatch.setattr(ghostty.os, "link", external_create)
+    with pytest.raises(ghostty.ConfigError, match="appeared after preparation"):
+        ghostty.write_config(cfg, "stale\n")
+    assert cfg.read_bytes() == b"external new file\n"
+    assert list(cfg.parent.iterdir()) == [cfg]
+
+
+def test_rollback_refuses_conflicting_explicit_target(sandbox, tmp_path, capsys):
+    _, cfg = sandbox
+    cfg.write_text(BASE)
+    receipt = ghostty.write_config(cfg, "current\n")
+    other = tmp_path / "other"
+    other.write_text("unrelated\n")
+    assert main(["rollback", "--config", str(other), "--no-reload", str(receipt)]) == 1
+    assert "but the selected config is" in capsys.readouterr().err
+    assert cfg.read_text() == "current\n"
+    assert other.read_text() == "unrelated\n"
+
+
+@pytest.mark.parametrize("part", ["backup", "origin"])
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "oversized"])
+def test_rollback_refuses_unsafe_backup_source(sandbox, capsys, part, kind):
+    _, cfg = sandbox
+    cfg.write_text(BASE)
+    receipt = ghostty.write_config(cfg, "current\n")
+    path = receipt if part == "backup" else receipt.with_name(receipt.name + ".origin")
+    path.unlink()
+    if kind == "symlink":
+        path.symlink_to(cfg)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        with path.open("wb") as file:
+            file.truncate(4 * 1024 * 1024 + 1)
+    assert main(["rollback", "--no-reload", str(receipt)]) == 1
+    assert "cannot read backup" in capsys.readouterr().err
+    assert cfg.read_text() == "current\n"

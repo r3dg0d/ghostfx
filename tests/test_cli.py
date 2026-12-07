@@ -1,8 +1,10 @@
 import json
+from pathlib import Path
 
-from conftest import needs_glslang
+import pytest
 
 from ghostfx.cli import detect_colorspace, main
+from ghostfx.ghostty import read_state
 
 
 def run(capsys, *argv):
@@ -23,15 +25,16 @@ def test_list_search_info_json(sandbox, capsys):
     assert sum(json.loads(out).values()) >= 180
 
 
-@needs_glslang
 def test_apply_current_disable_uninstall(sandbox, capsys):
     home, cfg = sandbox
     cfg.write_text("font-size = 12\n")
     rc, out, _ = run(capsys, "apply", "nebula", "--preset", "subtle", "--no-reload", "--json")
     assert rc == 0, out
     data = json.loads(out)
-    assert data["backup"] and (home / "shaders" / "nebula.glsl").exists()
-    assert "custom-shader = " in cfg.read_text()
+    path, = read_state(cfg).managed_shaders
+    shader = Path(path)
+    assert data["backup"] and shader.parent == home / "shaders" / "applied"
+    assert shader.exists() and "custom-shader = " in cfg.read_text()
     rc, out, _ = run(capsys, "current", "--json")
     assert json.loads(out)["current"] == "nebula"
     rc, _, err = run(capsys, "uninstall", "nebula", "--yes")
@@ -39,7 +42,8 @@ def test_apply_current_disable_uninstall(sandbox, capsys):
     assert run(capsys, "disable", "--no-reload")[0] == 0
     assert cfg.read_text() == "font-size = 12\n"
     assert run(capsys, "uninstall", "nebula", "--yes")[0] == 0
-    assert not (home / "shaders" / "nebula.glsl").exists()
+    assert shader.exists()
+    assert json.loads((home / "state.json").read_text())["installed"] == {}
 
 
 def test_apply_dry_run_and_foreign_shader_protection(sandbox, capsys):
@@ -90,3 +94,140 @@ def test_colorspace_detection():
 def test_doctor_runs(sandbox, capsys):
     rc, out, _ = run(capsys, "doctor", "--json")
     assert rc == 0 and any(c["check"] == "config" for c in json.loads(out))
+
+
+def test_refused_apply_does_not_install_or_mutate_existing_shader(sandbox, capsys):
+    home, cfg = sandbox
+    cfg.write_text("custom-shader = /foreign.glsl\n")
+    assert run(capsys, "apply", "fog", "--no-reload")[0] == 1
+    assert not home.exists()
+    assert run(capsys, "apply", "fog", "--chain", "--no-reload")[0] == 0
+    artifacts = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    original = cfg.read_bytes()
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 1
+    assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == artifacts
+    assert cfg.read_bytes() == original
+
+
+def test_explicit_apply_uses_target_colorspace_then_restores_exact_bytes(sandbox, capsys, tmp_path):
+    home, default = sandbox
+    default.write_text("alpha-blending = native\n")
+    alternate = tmp_path / "alternate"
+    original = b"# alternate file\r\nalpha-blending = linear-corrected\r\n"
+    alternate.write_bytes(original)
+    rc, out, err = run(capsys, "apply", "fog", "--config", str(alternate), "--no-reload", "--json")
+    assert rc == 0, err
+    receipt = json.loads(out)
+    assert default.read_text() == "alpha-blending = native\n"
+    assert receipt["config"] == str(alternate)
+    path, = read_state(alternate).managed_shaders
+    assert Path(path).parent == home / "shaders" / "applied"
+    assert "#define GFX_COLORSPACE 2" in Path(path).read_text()
+    assert run(capsys, "rollback", "--config", str(alternate), "--no-reload")[0] == 0
+    assert alternate.read_bytes() == original
+
+
+@pytest.mark.parametrize("text", [
+    "# >>> ghostfx >>>\ncustom-shader = already-here.glsl\n",
+    "# <<< ghostfx <<<\n# >>> ghostfx >>>\n",
+    "# >>> ghostfx >>>\n# <<< ghostfx <<<\n# >>> ghostfx >>>\n# <<< ghostfx <<<\n",
+])
+def test_malformed_ghostfx_markers_fail_closed(sandbox, capsys, text):
+    home, cfg = sandbox
+    cfg.write_text(text)
+    rc, _, err = run(capsys, "apply", "fog", "--replace", "--no-reload")
+    assert rc == 1 and "malformed GhostFX managed block" in err
+    assert run(capsys, "disable", "--no-reload")[0] == 1
+    assert cfg.read_text() == text and not home.exists()
+
+
+def test_rollback_restores_shader_bytes_after_applying_two_presets(sandbox, capsys, tmp_path):
+    home, config = sandbox
+    config.write_bytes(b"font-size = 12\r\n")
+    other = tmp_path / "other"
+    other.write_text("font-size = 14\n")
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 0
+    first_config = config.read_bytes()
+    first_path, = map(Path, read_state(config).managed_shaders)
+    first_shader = first_path.read_bytes()
+    assert run(capsys, "apply", "fog", "--preset", "cinematic", "--no-reload")[0] == 0
+    second_path, = map(Path, read_state(config).managed_shaders)
+    assert second_path != first_path
+    assert second_path.read_bytes() != first_shader
+
+    assert run(capsys, "apply", "nebula", "--config", str(other), "--no-reload")[0] == 0
+    assert json.loads(run(capsys, "current", "--json")[1])["current"] == "fog"
+    assert json.loads(run(capsys, "current", "--config", str(other), "--json")[1])["current"] == "nebula"
+
+    assert run(capsys, "rollback", "--no-reload")[0] == 0
+    assert config.read_bytes() == first_config
+    restored, = map(Path, read_state(config).managed_shaders)
+    assert restored == first_path and restored.read_bytes() == first_shader
+
+    # Reapplying identical GLSL reuses the stored file.
+    identity = first_path.stat().st_ino
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 0
+    assert first_path.stat().st_ino == identity
+    assert len(list((home / "shaders" / "applied").glob("fog-*.glsl"))) == 2
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_rollback_refuses_damaged_applied_build(sandbox, capsys, damage):
+    home, config = sandbox
+    config.write_text("font-size = 12\n")
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 0
+    first_path, = map(Path, read_state(config).managed_shaders)
+    assert run(capsys, "apply", "fog", "--preset", "cinematic", "--no-reload")[0] == 0
+    if damage == "missing":
+        first_path.unlink()
+    else:
+        first_path.write_text("changed fixture")
+    before = config.read_bytes()
+    backups = list((home / "backups").iterdir())
+    for extra in (["--dry-run"], []):
+        rc, _, err = run(capsys, "rollback", "--no-reload", *extra)
+        assert rc == 1 and "applied shader is missing or has changed" in err
+        assert config.read_bytes() == before
+        assert list((home / "backups").iterdir()) == backups
+
+
+def test_legacy_shader_and_uninstall_keep_existing_rollback_builds(sandbox, capsys):
+    home, config = sandbox
+    assert run(capsys, "install", "fog")[0] == 0
+    legacy = home / "shaders" / "fog.glsl"
+    legacy_shader = legacy.read_bytes()
+    config.write_text(f"# >>> ghostfx >>>\ncustom-shader = {legacy}\n# <<< ghostfx <<<\n")
+    original_config = config.read_bytes()
+
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 0
+    applied, = map(Path, read_state(config).managed_shaders)
+    prior_build = applied.read_bytes()
+    assert legacy.read_bytes() == legacy_shader
+    assert run(capsys, "rollback", "--no-reload")[0] == 0
+    assert config.read_bytes() == original_config and legacy.read_bytes() == legacy_shader
+
+    assert run(capsys, "apply", "fog", "--preset", "subtle", "--no-reload")[0] == 0
+    assert run(capsys, "disable", "--no-reload")[0] == 0
+    assert run(capsys, "uninstall", "fog", "--yes")[0] == 0
+    assert applied.read_bytes() == prior_build
+    assert run(capsys, "rollback", "--no-reload")[0] == 0
+    assert read_state(config).managed_shaders == [str(applied)]
+
+
+def test_managed_config_handoff_resolves_preset_file_and_overrides(sandbox, capsys, tmp_path):
+    home, cfg = sandbox
+    managed = tmp_path / "managed.conf"
+    managed.write_text("# Generated by Home Manager\nalpha-blending = native\n")
+    cfg.symlink_to(managed)
+    preset = tmp_path / "fixture.toml"
+    preset.write_text('[shader]\nname = "fog"\nbase = "subtle"\n[colors]\nprimary = "#123456"\n')
+    rc, snippet, _ = run(capsys, "apply", "--preset", str(preset), "--legacy",
+                         "--set", "intensity=0.432198765", "--reduced-motion", "--animation", "false")
+    assert rc == 3
+    assert 'shader = "fog";' in snippet and 'preset = "subtle";' in snippet
+    assert 'colorspace = "native";' in snippet and 'legacy = true;' in snippet
+    assert 'animation = "false";' in snippet
+    assert '"primary" = "#123456";' in snippet and '"intensity" = "0.432198765";' in snippet
+    assert str(preset) not in snippet
+    assert cfg.is_symlink() and managed.read_text() == "# Generated by Home Manager\nalpha-blending = native\n"
+    assert not home.exists()

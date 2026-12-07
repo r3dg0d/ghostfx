@@ -70,6 +70,24 @@ ghostfx rollback                     # restore the previous config
 Ghostty on Linux reloads automatically (GhostFX sends `SIGUSR2`). On macOS, press
 **cmd+shift+,**.
 
+`ghostfx rollback` restores the latest backup recorded for the selected config
+(`--config PATH` or the usual Ghostty config). It restores the original bytes,
+including line endings, and saves the outgoing config first. Use
+`ghostfx rollback --list` to inspect other backups and pass the desired backup
+path explicitly to restore its recorded origin. If you also pass
+`--config PATH`, that path must match the recorded origin. GhostFX reads
+regular backup files up to 4 MiB. Older backups with an ambiguous
+relative origin are rejected. After inspecting one, copy it without its
+`.origin` sidecar and name the intended target with `--config PATH`.
+
+New applies keep each distinct GLSL build under `ghostfx/shaders/applied/`
+using its SHA-256. Rolling back a config restores the build it referenced.
+A changed or missing build stops rollback before the config is edited.
+Keep this directory with the config backups. Disable and uninstall
+retain those builds for rollback. Older backups can point to a mutable
+shader filename. They restore the saved config bytes and need the shader
+file it referenced at the time.
+
 ## CLI
 
 ```
@@ -83,7 +101,7 @@ ghostfx export <id> -o file.glsl             ghostfx preset create <name> --shad
 ghostfx current | disable [--restore]        ghostfx config show | edit | validate | path
 ghostfx uninstall <id>                       ghostfx rollback [--list]
 ghostfx validate [paths...]                  ghostfx benchmark <id...> | --all
-ghostfx doctor | update | version            ghostfx tui
+ghostfx performance <dataset.json>           ghostfx doctor | update | version | tui
 ```
 
 Build options: `--preset`, `--palette`, `--quality eco|balanced|ultra`, `--set key=value`,
@@ -93,6 +111,17 @@ Build options: `--preset`, `--palette`, `--quality eco|balanced|ultra`, `--set k
 If you already have your own `custom-shader` lines, `apply` stops and asks. `--replace`
 comments them out in a way `disable --restore` can undo. `--chain` keeps them, and Ghostty
 then runs both shaders.
+A refused apply (foreign shader conflict or malformed managed block)
+does not write the shader, config, backups, or state. When applying to
+an explicit config, automatic colorspace follows that selected file;
+an explicit colorspace still takes precedence.
+GhostFX checks that the selected regular config (up to 4 MiB) still matches
+the prepared file before editing, disabling or rolling it back. If it
+changed, retry with the current file. GhostFX commands cooperate through
+an advisory lock; unrelated editors do not have to honor it, so do not
+edit the same config simultaneously. A successful apply is still not
+an atomic transaction across shader, config and state.
+
 
 ## Presets and palettes
 
@@ -123,6 +152,102 @@ palette = "cyberpunk-purple"
 depth = 1.4
 ```
 
+## Studio: offline configuration and visual preview
+
+```bash
+ghostfx studio ender-portal --preset subtle --palette arctic-ice --json
+ghostfx studio vhs-horror --reduced-motion --reduced-flash --accessibility --json
+ghostfx studio --preset ./my-portal.toml --set intensity=0.42 --no-distort --glsl > preview.glsl
+ghostfx studio --preset ./my-portal.toml --proof ./preview.png --proof-time 1.25 --json
+ghostfx studio --preset ./my-portal.toml --set intensity=0.42 --save-preset ./resolved.toml --json
+```
+
+Studio exposes the resolved parameter types, values, allowed ranges,
+palette, shader capability declarations, and the SHA-256 of the exact
+built GLSL. The optional preset must be an explicit TOML file or a built-in
+name; Studio never looks up your named user presets, reads your Ghostty
+configuration, or opens a window. Colour space defaults to the shader's
+auto mode unless your explicit inputs select another value. Set
+`--colorspace native` or `--colorspace linear` if matching a known target.
+
+Numbers, integer controls, boolean toggles and `#RRGGBB` colours are
+validated by the same builder. Quoted numeric strings in TOML are not
+numeric values; use native TOML numbers and booleans. By default Studio only
+inspects source and parameters. The opt-in `--proof` output shows a synthetic
+terminal beside the exact resolved shader at a fixed time. It needs the
+`preview` dependencies, glslangValidator, SPIRV-Cross, and Mesa llvmpipe EGL
+with OpenGL 4.3. It refuses a renderer other than llvmpipe and never opens a
+window or replaces an existing PNG. This is a single software-rendered frame,
+not live Ghostty output or a readability certification.
+
+For an interactive, dependency-free palette and preset editor, run:
+
+```sh
+ghostfx studio ender-portal --preset subtle --editor ./studio.html
+# Open studio.html locally in a browser. Edit, then download or copy the TOML.
+ghostfx studio --preset ./ghostfx-candidate.toml --json
+```
+
+You can also start the editor from an explicit preset TOML. The standalone
+HTML has no remote assets and shows palette changes and literal contrast on
+synthetic terminal text. Numeric bounds, booleans and dropdowns use the
+resolved shader's control schema. Invalid edits block downloading while the
+preview and read-only TOML keep showing the last valid candidate. The preview
+does not execute GLSL and can't show shader motion, glyph distortion or
+the actual Ghostty appearance. No server, Ghostty session or install is
+needed. The output must be a new `.html` path with an existing parent.
+
+Compare two saved or edited Studio presets for the same shader without
+applying either:
+
+```sh
+ghostfx studio-compare ./baseline.toml ./candidate.toml --html ./comparison.html
+ghostfx studio-compare ./baseline.toml ./candidate.toml --json
+```
+
+The report distinguishes changed resolved controls from changes to the
+actual generated GLSL (small numeric differences can round to the same
+shader source). Open the optional standalone HTML for before/after synthetic
+terminal palettes, literal contrast and source-only advisories. The report
+does not include preset file paths or execute shaders; it is not a check
+of actual Ghostty appearance, motion, contrast, or performance. HTML
+output requires a new path and never overwrites an earlier comparison.
+
+Use `--accessibility` for a [source-only advisory review](docs/ACCESSIBILITY.md#review-a-studio-preset-without-rendering)
+of resolved controls, literal palette contrast, and direct time/frame inputs.
+It is not a substitute for rendered readability or flicker testing.
+
+Use `--save-preset` to write resolved controls and literal colors to a new
+standalone TOML, without installing it. Studio rebuilds the generated TOML
+before publishing to verify that it reproduces the same GLSL in this GhostFX
+version. Reload it with `ghostfx studio --preset ./resolved.toml`. The target
+directory must exist and support hard links; existing paths are never
+overwritten. A saved preset does not pin the GhostFX shader catalog version.
+Choose `--legacy` when rebuilding if needed; preset TOML cannot encode that
+build flag, so saving with it is rejected.
+
+For a reproducible handoff to Ghostty, use a new ZIP:
+
+```sh
+ghostfx studio ender-portal --preset subtle --ghostty-bundle ./portal.zip --json
+ghostfx studio-verify-bundle ./portal.zip --sha256 "$TRUSTED_SHA256"
+unzip ./portal.zip -d ./portal
+ghostty --config-default-files=false --config-file="$PWD/portal/ghostty.conf"
+```
+
+The archive contains the exact resolved GLSL, a standalone relative-path
+config, and SHA-256 checksums for both. Keep the two files together. Studio
+does not launch Ghostty or read, merge, or change your personal settings.
+Save the export report's bundle SHA-256 separately and supply it as
+`TRUSTED_SHA256` before opening a transferred bundle. Verification checks
+the ZIP, exact standalone configuration and member hashes without
+extracting files. It establishes byte integrity against the provided
+digest. Review the shader's source and provenance separately.
+The archive is deterministic for the same resolved GLSL and target, and
+opening it is a deliberate separate step. Animation is disabled in the
+generated config; this is a portable reproduction of shader inputs, not a
+claim about pixel output on another Ghostty build or display.
+
 ## NixOS / Home Manager
 
 ```nix
@@ -142,10 +267,11 @@ programs.ghostfx = {
 };
 ```
 
-The module builds the shader at evaluation time and adds it to
+The module builds the shader as a Nix derivation and adds it to
 `programs.ghostty.settings.custom-shader`. Run `ghostfx` on such a system and it detects
 the read-only, Home Manager-generated config, so it prints the Nix snippet instead of
-editing anything. `nix build github:r3dg0d/ghostfx#shaders` gives you every shader with
+editing anything. The snippet includes the resolved controls, colours,
+colour space and animation setting. `nix build github:r3dg0d/ghostfx#shaders` gives you every shader with
 every preset. See [`examples/`](examples) for NixOS, Home Manager and Hyprland setups.
 
 ## Categories
@@ -169,11 +295,16 @@ only while the window is focused (`custom-shader-animation = true`). Use `--qual
 on laptops.
 
 `ghostfx benchmark <id> --sizes 1920x1080,2560x1440,3440x1440,3840x2160` measures GPU time
-offscreen through the same GLSL that Ghostty's OpenGL renderer runs. The numbers in
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) were measured on **software rendering**
-(Mesa llvmpipe). They are useful for ranking shaders against each other, not as GPU frame
-rates. No numbers from real GPUs (RTX 4090 or others) have been recorded yet; please
-contribute some with `ghostfx benchmark --all --save results.json`.
+offscreen through the same GLSL that Ghostty's OpenGL renderer runs. The
+[retained RTX 4090 sweep](benchmarks/results-rtx4090.json) covers 253 shaders at
+four target sizes. Classify the saved measurements without starting a renderer:
+
+```sh
+ghostfx performance benchmarks/results-rtx4090.json --resolution 3440x1440 --fps 180
+```
+
+This is measured shader p95 versus a chosen frame-time budget, **not measured
+Ghostty FPS**. See [method, thresholds and limitations](docs/PERFORMANCE.md).
 
 ## How it works
 

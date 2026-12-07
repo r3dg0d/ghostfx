@@ -14,7 +14,9 @@ OpenGL 4.3 context (a GPU driver, or Mesa llvmpipe under Xvfb).
 
 from __future__ import annotations
 
+import math
 import os
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -110,9 +112,25 @@ def _ctx():
     import moderngl
 
     kw = {}
-    if os.environ.get("GHOSTFX_LIBGL"):
-        kw["libgl"] = os.environ["GHOSTFX_LIBGL"]
-    return moderngl.create_standalone_context(require=430, **kw)
+    backend = os.environ.get("GHOSTFX_GL_BACKEND")
+    if backend:
+        if backend != "egl":
+            raise ValueError("GHOSTFX_GL_BACKEND must be 'egl' or unset")
+        kw["backend"] = backend
+    for option, variable in (("libgl", "GHOSTFX_LIBGL"), ("libegl", "GHOSTFX_LIBEGL")):
+        value = os.environ.get(variable)
+        if value:
+            if option == "libegl" and not backend:
+                raise ValueError("GHOSTFX_LIBEGL requires GHOSTFX_GL_BACKEND=egl")
+            kw[option] = value
+    ctx = moderngl.create_standalone_context(require=430, **kw)
+    expected = os.environ.get("GHOSTFX_REQUIRE_GL_RENDERER", "").strip()
+    if expected:
+        actual = ctx.info.get("GL_RENDERER", "?")
+        if expected.casefold() not in actual.casefold():
+            ctx.release()
+            raise RuntimeError(f"OpenGL renderer {actual!r} does not match {expected!r}")
+    return ctx
 
 
 class Renderer:
@@ -120,27 +138,36 @@ class Renderer:
     linear/linear-corrected (texture holds linear colour, output is
     sRGB-encoded); otherwise native (display-encoded throughout)."""
 
-    def __init__(self, src: str, width: int, height: int, terminal_png: Path | None = None, linear: bool = True):
+    def __init__(self, src: str, width: int, height: int, terminal_png: Path | None = None, linear: bool = True,
+                 *, terminal_image=None):
         import numpy as np
         from PIL import Image
 
         self.np = np
         self.w, self.h, self.linear = width, height, linear
         self.ctx = _ctx()
-        frag = ghostty_glsl(src)
-        self.prog = self.ctx.program(vertex_shader=VERT, fragment_shader=frag)
-        self.vao = self.ctx.vertex_array(self.prog, [])
-        self.ubo = self.ctx.buffer(reserve=UBO_SIZE)
+        try:
+            frag = ghostty_glsl(src)
+            self.prog = self.ctx.program(vertex_shader=VERT, fragment_shader=frag)
+            self.vao = self.ctx.vertex_array(self.prog, [])
+            self.ubo = self.ctx.buffer(reserve=UBO_SIZE)
 
-        term = Image.open(terminal_png or default_terminal()).convert("RGBA").resize((width, height))
-        arr = np.asarray(term, dtype=np.float32) / 255.0
-        arr = arr[::-1].copy()  # GL rows start at the bottom
-        if linear:
-            arr[..., :3] = srgb_to_linear(arr[..., :3])
-        self.tex = self.ctx.texture((width, height), 4, arr.tobytes(), dtype="f4")
-        self.tex.filter = (self.ctx.LINEAR, self.ctx.LINEAR)
-        self.tex.repeat_x = self.tex.repeat_y = False
-        self.fbo = self.ctx.simple_framebuffer((width, height), components=4, dtype="f4")
+            if terminal_image is None:
+                with Image.open(terminal_png or default_terminal()) as fixture:
+                    term = fixture.convert("RGBA").resize((width, height))
+            else:
+                term = terminal_image.convert("RGBA").resize((width, height))
+            arr = np.asarray(term, dtype=np.float32) / 255.0
+            arr = arr[::-1].copy()  # GL rows start at the bottom
+            if linear:
+                arr[..., :3] = srgb_to_linear(arr[..., :3])
+            self.tex = self.ctx.texture((width, height), 4, arr.tobytes(), dtype="f4")
+            self.tex.filter = (self.ctx.LINEAR, self.ctx.LINEAR)
+            self.tex.repeat_x = self.tex.repeat_y = False
+            self.fbo = self.ctx.simple_framebuffer((width, height), components=4, dtype="f4")
+        except BaseException:
+            self.ctx.release()
+            raise
 
     def draw(self, t: float, frame: int = 0) -> None:
         self.ubo.write(pack_uniforms(self.w, self.h, t, frame))
@@ -163,7 +190,9 @@ class Renderer:
         return Image.fromarray((rgb * 255 + 0.5).astype("uint8"), "RGB")
 
     def benchmark(self, frames: int = 60, warmup: int = 5) -> dict:
-        """GPU time per frame via GL timer queries (falls back to wall clock)."""
+        """GPU time per frame via GL timer queries plus separate wall-clock timing."""
+        if frames < 1:
+            raise ValueError("frames must be positive")
         for i in range(warmup):
             self.draw(i / 60)
         self.ctx.finish()
@@ -181,10 +210,12 @@ class Renderer:
             "width": self.w,
             "height": self.h,
             "frames": frames,
-            "gpu_ms_median": round(gpu[len(gpu) // 2], 4),
-            "gpu_ms_p95": round(gpu[int(len(gpu) * 0.95) - 1], 4),
+            "gpu_ms_median": round(statistics.median(gpu), 4),
+            "gpu_ms_p95": round(gpu[math.ceil(len(gpu) * 0.95) - 1], 4),
             "wall_ms_mean": round(wall, 4),
             "renderer": self.ctx.info.get("GL_RENDERER", "?"),
+            "gl_vendor": self.ctx.info.get("GL_VENDOR", "?"),
+            "gl_version": self.ctx.info.get("GL_VERSION", "?"),
         }
 
     def release(self) -> None:
