@@ -20,22 +20,27 @@ caller gets the declarative snippet to use instead.
 from __future__ import annotations
 
 import datetime as _dt
+import fcntl
+import hashlib
+import json
 import os
 import re
-import shutil
 import signal
+import stat
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .paths import backup_dir, ghostty_config_path
+from .paths import backup_dir, ghostty_config_path, installed_shader_dir
 
 BEGIN = "# >>> ghostfx >>>"
 END = "# <<< ghostfx <<<"
 DISABLED = "# ghostfx-disabled: "
 _SHADER_RE = re.compile(r"^\s*custom-shader\s*=\s*(.*?)\s*$")
 _ANIM_RE = re.compile(r"^\s*custom-shader-animation\s*=")
+_APPLIED_NAME = re.compile(r"([a-z0-9-]+)-([a-f0-9]{64})\.glsl")
 
 
 class ConfigError(RuntimeError):
@@ -67,7 +72,13 @@ def is_nix_managed(path: Path) -> bool:
     if path.exists() and not os.access(path, os.W_OK):
         return True
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:400]
+        if not path.is_file():
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            head = stream.read(400).decode("utf-8", errors="replace")
     except OSError:
         return False
     low = head.lower()
@@ -77,11 +88,13 @@ def is_nix_managed(path: Path) -> bool:
 def _split(text: str) -> tuple[list[str], list[str], list[str]]:
     """Return (before, managed block body, after) lines."""
     lines = text.splitlines()
-    try:
-        b = lines.index(BEGIN)
-        e = lines.index(END, b)
-    except ValueError:
+    beginnings = [i for i, line in enumerate(lines) if line.strip() == BEGIN]
+    endings = [i for i, line in enumerate(lines) if line.strip() == END]
+    if not beginnings and not endings:
         return lines, [], []
+    if len(beginnings) != 1 or len(endings) != 1 or beginnings[0] >= endings[0]:
+        raise ConfigError("malformed GhostFX managed block; repair duplicate, incomplete or misplaced markers first")
+    b, e = beginnings[0], endings[0]
     return lines[:b], lines[b + 1 : e], lines[e + 1 :]
 
 
@@ -105,15 +118,63 @@ def read_state(path: Path | None = None) -> ConfigState:
     return ConfigState(path, exists, managed, foreign, disabled, anim, is_nix_managed(path))
 
 
-def backup(path: Path) -> Path | None:
-    if not path.exists():
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    data: bytes | None
+    identity: tuple[int, ...] | None
+    mode: int = 0o644
+
+    def text(self) -> str:
+        try:
+            return (self.data or b"").decode("utf-8")
+        except UnicodeError as exc:
+            raise ConfigError("Ghostty config is not UTF-8") from exc
+
+
+def config_snapshot(path: Path) -> ConfigSnapshot:
+    def identity(st: os.stat_result) -> tuple[int, ...]:
+        return st.st_dev, st.st_ino, st.st_size, st.st_mode, st.st_mtime_ns, st.st_ctime_ns
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return ConfigSnapshot(None, None)
+    except OSError as exc:
+        raise ConfigError(f"cannot open safe regular Ghostty config: {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ConfigError(f"Ghostty config must be a regular file: {path}")
+        data = stream.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise ConfigError(f"Ghostty config exceeds 4 MiB: {path}")
+        try:
+            after = path.lstat()
+        except FileNotFoundError as exc:
+            raise ConfigError(f"Ghostty config changed during read: {path}; retry") from exc
+        if identity(before) != identity(os.fstat(stream.fileno())) or identity(before) != identity(after):
+            raise ConfigError(f"Ghostty config changed during read: {path}; retry")
+    return ConfigSnapshot(data, identity(before), stat.S_IMODE(before.st_mode) & 0o777)
+
+
+def require_unchanged(path: Path, expected: ConfigSnapshot) -> None:
+    if config_snapshot(path) != expected:
+        raise ConfigError(f"Ghostty config changed after preparation: {path}; retry with the latest file")
+
+
+def backup(path: Path, expected: ConfigSnapshot | None = None) -> Path | None:
+    snapshot = expected if expected is not None else config_snapshot(path)
+    if snapshot.data is None:
         return None
     d = backup_dir()
     d.mkdir(parents=True, exist_ok=True)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     dest = d / f"{path.name}.{stamp}"
-    shutil.copy2(path, dest)
-    (d / f"{path.name}.{stamp}.origin").write_text(str(path), encoding="utf-8")
+    with dest.open("xb") as f:
+        f.write(snapshot.data)
+    dest.chmod(snapshot.mode)
+    (d / f"{path.name}.{stamp}.origin").write_bytes(os.fsencode(path.absolute()))
     return dest
 
 
@@ -121,24 +182,96 @@ def list_backups() -> list[Path]:
     d = backup_dir()
     if not d.is_dir():
         return []
-    return sorted((p for p in d.iterdir() if not p.name.endswith(".origin")), key=lambda p: p.name)
+    return sorted(
+        (p for p in d.iterdir() if p.is_file() and not p.name.endswith(".origin")),
+        key=lambda p: p.name.rsplit(".", 1)[-1],
+    )
 
 
 def atomic_write(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes, expected: ConfigSnapshot | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    mode = expected.mode if expected is not None else (path.stat().st_mode & 0o777 if path.exists() else 0o644)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        if expected is not None:
+            require_unchanged(path, expected)
+        if expected is not None and expected.data is None:
+            try:
+                os.link(tmp, path)
+            except FileExistsError as exc:
+                raise ConfigError(f"Ghostty config appeared after preparation: {path}; retry") from exc
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def applied_shader_path(shader_id: str, source: bytes) -> Path:
+    digest = hashlib.sha256(source).hexdigest()
+    return installed_shader_dir().absolute() / "applied" / f"{shader_id}-{digest}.glsl"
+
+
+def _applied_digest(path: Path) -> re.Match[str] | None:
+    if path.absolute().parent == installed_shader_dir().absolute() / "applied":
+        return _APPLIED_NAME.fullmatch(path.name)
+    return None
+
+
+def managed_shader_id(value: str) -> str | None:
+    path = Path(value).absolute()
+    if match := _applied_digest(path):
+        return match[1]
+    if path.parent == installed_shader_dir().absolute() and path.suffix == ".glsl":
+        return path.stem
+    return None
+
+
+def _check_applied_shader(path: Path, digest: str, *, allow_missing: bool = False) -> bool:
+    try:
+        snapshot = config_snapshot(path)
+    except ConfigError as exc:
+        raise ConfigError(f"cannot verify applied shader {path}: {exc}") from exc
+    if snapshot.data is None and allow_missing:
+        return False
+    if snapshot.data is None or hashlib.sha256(snapshot.data).hexdigest() != digest:
+        raise ConfigError(f"applied shader is missing or has changed: {path}")
+    return True
+
+
+def publish_applied_shader(path: Path, data: bytes) -> None:
+    digest = hashlib.sha256(data).hexdigest()
+    if _check_applied_shader(path, digest, allow_missing=True):
+        return
+    try:
+        _atomic_write_bytes(path, data, ConfigSnapshot(None, None))
+    except ConfigError:
+        # A different GhostFX process can publish the same build first.
+        _check_applied_shader(path, digest)
+
+
+def _check_rollback_shaders(data: bytes) -> None:
+    try:
+        _, block, _ = _split(data.decode("utf-8", errors="surrogateescape"))
+    except ConfigError:
+        # Preserve byte-for-byte restoration of legacy backups.
+        return
+    for line in block:
+        if match := _SHADER_RE.match(line):
+            path = Path(match[1])
+            if applied := _applied_digest(path):
+                _check_applied_shader(path, applied[2])
 
 
 def render_block(shader_paths: list[str], animation: str | None) -> list[str]:
@@ -160,7 +293,7 @@ def plan_apply(
 ) -> str:
     """Return the new config text. Pure function: no I/O."""
     before, _block, after = _split(text)
-    has_block = BEGIN in text.splitlines()
+    has_block = any(line.strip() == BEGIN for line in text.splitlines())
     rest = before + after
     foreign = [l for l in rest if _SHADER_RE.match(l)]
     if foreign and not (replace_foreign or chain):
@@ -195,31 +328,96 @@ def plan_disable(text: str, restore: bool = False) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def write_config(path: Path, new_text: str, dry_run: bool = False) -> Path | None:
+def _commit_config(path: Path, data: bytes, expected: ConfigSnapshot,
+                   before_write: Callable[[], None] | None = None) -> Path | None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Cooperative GhostFX writers serialize even across explicit paths
+        # aliasing this directory. Other editors need not honor this lock.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        require_unchanged(path, expected)
+        if is_nix_managed(path):
+            raise ManagedByNix(f"{path} is managed by Nix/Home Manager and is read-only")
+        if before_write is not None:
+            before_write()
+        require_unchanged(path, expected)
+        b = backup(path, expected)
+        try:
+            _atomic_write_bytes(path, data, expected)
+        except ConfigError:
+            if b is not None:
+                b.unlink(missing_ok=True)
+                b.with_name(b.name + ".origin").unlink(missing_ok=True)
+            raise
+        return b
+    finally:
+        os.close(directory)
+
+
+def write_config(path: Path, new_text: str, dry_run: bool = False, *,
+                 expected: ConfigSnapshot | None = None,
+                 before_write: Callable[[], None] | None = None) -> Path | None:
     if is_nix_managed(path):
         raise ManagedByNix(f"{path} is managed by Nix/Home Manager and is read-only")
     if dry_run:
         return None
-    b = backup(path)
-    atomic_write(path, new_text)
-    return b
+    snapshot = expected if expected is not None else config_snapshot(path)
+    return _commit_config(path, new_text.encode("utf-8"), snapshot, before_write)
 
 
-def rollback(to: Path | None = None, dry_run: bool = False) -> tuple[Path, Path]:
-    backups = list_backups()
+def _backup_origin(path: Path) -> Path | None:
+    origin_file = path.with_name(path.name + ".origin")
+    try:
+        snapshot = config_snapshot(origin_file)
+    except (ConfigError, OSError) as e:
+        raise ConfigError(f"cannot read backup origin {origin_file}: {e}") from e
+    if snapshot.data is None:
+        return None
+    origin = os.fsdecode(snapshot.data)
+    if "\0" in origin or not Path(origin).is_absolute():
+        raise ConfigError(
+            f"backup {path} has an invalid or relative origin; inspect it and copy the backup "
+            "without its sidecar before explicitly restoring it to a selected config"
+        )
+    return Path(origin)
+
+
+def rollback(
+    to: Path | None = None, dry_run: bool = False, *, config_path: Path | None = None
+) -> tuple[Path, Path]:
+    target = (config_path or ghostty_config_path()).absolute()
     if to is None:
-        if not backups:
-            raise ConfigError("no GhostFX backups to roll back to")
-        to = backups[-1]
-    origin_file = to.with_name(to.name + ".origin")
-    target = Path(origin_file.read_text().strip()) if origin_file.exists() else ghostty_config_path()
+        for candidate in reversed(list_backups()):
+            try:
+                origin = _backup_origin(candidate)
+            except ConfigError:
+                continue
+            if origin == target:
+                to = candidate
+                break
+        if to is None:
+            raise ConfigError(f"no GhostFX backups recorded for {target}; check rollback --list")
+    else:
+        origin = _backup_origin(to)
+        if origin is not None:
+            if config_path is not None and origin != target:
+                raise ConfigError(f"backup belongs to {origin}, but the selected config is {target}")
+            target = origin
+
     if is_nix_managed(target):
         raise ManagedByNix(f"{target} is managed by Nix/Home Manager and is read-only")
+    snapshot = config_snapshot(target)
+    try:
+        data = config_snapshot(to).data
+    except (ConfigError, OSError) as e:
+        raise ConfigError(f"cannot read backup {to}: {e}") from e
+    if data is None:
+        raise ConfigError(f"backup is missing: {to}")
+    _check_rollback_shaders(data)
     if not dry_run:
-        backup(target)
-        atomic_write(target, to.read_text(encoding="utf-8"))
+        _commit_config(target, data, snapshot)
     return to, target
-
 
 def reload_ghostty() -> str:
     """Ask running Ghostty instances to reload their configuration.
@@ -247,13 +445,24 @@ def reload_ghostty() -> str:
     return f"sent SIGUSR2 to {len(pids)} Ghostty process(es) to reload the config"
 
 
-def home_manager_snippet(shader_id: str, preset: str = "balanced") -> str:
-    return (
-        "# Your Ghostty config is managed by Home Manager. Add this instead:\n"
-        "programs.ghostfx = {\n"
-        "  enable = true;\n"
-        f'  shader = "{shader_id}";\n'
-        f'  preset = "{preset}";\n'
-        "};\n"
-        "# then run: home-manager switch"
-    )
+def home_manager_snippet(
+    shader_id: str, preset: str, *, colorspace: str,
+    settings: dict[str, str], legacy: bool, animation: str | None,
+) -> str:
+    def literal(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False).replace("${", r"\${")
+
+    lines = [
+        "# Your Ghostty config is managed by Home Manager. Add this instead:",
+        "programs.ghostfx = {",
+        "  enable = true;",
+        f"  shader = {literal(shader_id)};",
+        f"  preset = {literal(preset)};",
+        f"  colorspace = {literal(colorspace)};",
+        f"  legacy = {str(legacy).lower()};",
+    ]
+    if animation is not None:
+        lines.append(f"  animation = {literal(animation)};")
+    lines.append("  settings = {")
+    lines.extend(f"    {literal(key.lower())} = {literal(value)};" for key, value in sorted(settings.items()))
+    return "\n".join([*lines, "  };", "};"])

@@ -1,10 +1,10 @@
 # Performance
 
-> **These numbers come from software rendering, not a GPU.** They were measured with Mesa
+> **The first results table comes from software rendering, not a GPU.** They were measured with Mesa
 > `llvmpipe (LLVM 20.1.2, 256 bits)` on a 4-vCPU cloud VM (Intel Xeon @ 2.10 GHz, no GPU), under Xvfb, on 2026-10-19.
 > llvmpipe runs the fragment shader on the CPU, so absolute times say nothing about GPU
-> frame rates. Use this table only to **rank shaders against each other**. No
-> RTX 4090, Apple Silicon or other real-GPU measurements have been recorded yet.
+> frame rates. Use this table only to **rank shaders against each other**. Its results
+> are separate from the headless hardware procedure below.
 
 ## Method
 
@@ -16,7 +16,9 @@
 4. times each frame with `GL_TIME_ELAPSED` queries. The table shows 10 frames after warm-up,
    as median / p95 in milliseconds per frame.
 
-Raw data: [`benchmarks/results.json`](../benchmarks/results.json).
+Raw data: [`benchmarks/results.json`](../benchmarks/results.json). The published run used
+older timing summaries (upper middle sample for the median and a rounded-down
+p95 rank). New runs use the conventional median and nearest-rank p95.
 
 ## Results (llvmpipe, ms per frame, median / p95)
 
@@ -66,3 +68,121 @@ GHOSTFX_BENCH_ALL=1 benchmarks/run.sh   # every shader
 Open a PR with the resulting `benchmarks/results.json`, plus your GPU, driver and OS. Real GPU
 numbers, particularly from an RTX 4090 at 3440×1440 and from Apple Silicon, are the most-wanted
 contribution before v1.0.
+
+
+### Headless Linux with EGL
+
+The renderer still uses ModernGL's default backend unless you opt into EGL.
+For an RTX 4090 headless run, set the expected renderer so an accidental
+software fallback fails instead of being reported as a hardware measurement:
+
+```sh
+env -u DISPLAY -u WAYLAND_DISPLAY GHOSTFX_GL_BACKEND=egl \
+  GHOSTFX_REQUIRE_GL_RENDERER="RTX 4090" \
+  GHOSTFX_BENCH_OUT=/tmp/ghostfx-rtx4090.json \
+  GHOSTFX_BENCH_ALL=1 benchmarks/run.sh
+```
+
+If library discovery fails, set `GHOSTFX_LIBEGL` and optionally `GHOSTFX_LIBGL`
+to the absolute paths of the system EGL/OpenGL loader libraries. On GLVND
+systems, `__EGL_VENDOR_LIBRARY_FILENAMES` can select the NVIDIA EGL vendor JSON
+for this process. The selected NVIDIA userspace must match the loaded kernel
+driver; inspect `/proc/driver/nvidia/version` on Linux. Correct the benchmark
+process environment rather than changing the active desktop's graphics stack.
+The JSON output identifies the OpenGL renderer, vendor and driver version.
+
+These are offscreen draw timings, not interactive Ghostty FPS. GPU timer
+queries include drawing to the target and exclude shader compilation, context
+creation and terminal presentation. The separately measured wall mean includes
+CPU draw submission and waiting on the query results. Clocks, desktop load and
+sample order can affect timings, so include the run method and driver when
+reporting results.
+
+
+### RTX 4090 sweep (2026-12-03 UTC)
+
+All 253 balanced presets ran at each of four target sizes on NVIDIA driver
+620.73.04: 1,012 shader/size combinations, five warm-up draws and 20 timed draws
+per combination. The RTX 4090 renderer was verified for every combination.
+[Raw GPU and wall timings](../benchmarks/results-rtx4090.json).
+
+| Size | Median of shader medians (ms) | Median of shader p95s (ms) | Worst shader p95 (ms) |
+| --- | ---: | ---: | ---: |
+| 1920x1080 | 0.3369 | 0.3594 | 2.4494 |
+| 2560x1440 | 0.7276 | 0.8387 | 3.9270 |
+| 3440x1440 | 0.5591 | 0.5837 | 3.2993 |
+| 3840x2160 | 0.3881 | 0.3942 | 5.2285 |
+
+This is one uncontrolled-clock sweep per resolution, run sequentially in the
+order 3440×1440, 1920×1080, 2560×1440, 3840×2160. The catalog aggregate is not
+monotonic with resolution, so do not treat ratios as controlled scaling data.
+At 3440×1440, the highest measured p95 was 3.2993 ms. That is GPU draw time
+only, not an end-to-end frame-time or refresh-rate guarantee.
+
+
+### Classify measured frame-budget use offline
+
+```sh
+ghostfx performance benchmarks/results-rtx4090.json --fps 180 --top 5
+ghostfx performance benchmarks/results-rtx4090.json --resolution 3440x1440 \
+  --preset balanced --quality preset-default --fps 180 --json
+```
+
+The selected FPS only sets a reference time budget: `1000 / FPS` ms. A measured
+offscreen GPU p95 using up to 25% of that budget is `low-share`, up to 50%
+is `medium-share`, up to 100% is `high-share`, and above 100% is
+`over-budget`. These are reporting thresholds, not Ghostty performance
+recommendations. With multiple measured resolutions, the shader summary uses
+its highest measured p95, **not** presumed 4K performance and not the slowest
+individual frame. The report never interpolates unmeasured sizes or profiles,
+and JSON shows how many sizes were measured for each shader. Twenty samples
+give a coarse p95. Run order, clocks, load, driver, fixture, and quality matter.
+
+For a new dataset, use `ghostfx benchmark --all --frames 20 --report-format
+--save /tmp/ghostfx-bench.json` under the intended environment. The extra
+metadata includes backend, GPU/driver, preset, optional quality override, and
+sample count. Legacy raw/software tables are not classified against hardware
+budgets. The `performance` command only reads the file and writes to stdout;
+it does not change settings or run GPU work.
+
+### Private Ghostty Wayland presentation feedback
+
+This is a **different measurement** from the offscreen GPU query: Ghostty
+submits a window frame and a Wayland compositor reports a presentation timestamp.
+Run a single window in a **disposable compositor session**, with a private
+home/config, synthetic terminal text, and a finite duration. Enable
+`WAYLAND_DEBUG=client` for that client only; never collect a real desktop or
+work terminal trace. Record the compositor renderer, Ghostty’s EGL vendor,
+driver and version, window size, nominal refresh and any CPU presentation
+fallback separately. Then run:
+
+```sh
+python3 scripts/wayland-pacing.py private-client.log --warmup-seconds 1
+```
+
+The offline helper selects the only xdg-toplevel, pairs its
+`wp_presentation_feedback.presented` events with their surface requests,
+deduplicates equal timestamps, and reports p95/max presentation intervals
+and discarded feedback separately. It refuses a callback-only or multi-window
+trace. Headless compositors report virtual output timing, not physical
+scanout, shader draw time, or input latency.
+
+Equal nonzero compositor refresh hints do **not** prove a fixed display
+mode. The helper distinguishes v3 fixed/variable rate flags from older or
+unspecified flags, and checks the synchronized output of each measured
+frame. It suppresses the 1.5× reference count for variable or mixed
+modes, switched or unidentified outputs, and inconsistent/zero refresh
+hints. Stable legacy output can still have a heuristic reference, marked
+`legacy-or-unspecified-hint`. If a stable fixed-rate trace supplies a
+consistent, nonzero vertical-retrace counter, the helper can additionally
+report unobserved retraces between recorded presentations. Those are not
+a count of application-rendered frames dropped or proof of hardware scanout.
+
+A private Ghostty 1.4.0/GTK + Weston 16 headless EGL run using NVIDIA
+620.73.04 verified graphics processes on RTX 4090 for an animated
+minimal control and Ender Portal. At the virtual 60 Hz setpoint and after
+the first second, the control had 542 presentations (p95 16.667 ms, maximum
+16.667 ms) and Ender Portal 543 (p95 16.667 ms, maximum 18.422 ms) over
+roughly nine seconds each. **GTK fell back to CPU presentation** after a
+DMA-BUF modifier import failure, despite hardware OpenGL rendering.
+Do not extrapolate this run to a physical or high-refresh display.

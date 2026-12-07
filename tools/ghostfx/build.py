@@ -7,6 +7,7 @@ uses and prepends its parameters as #defines.
 
 from __future__ import annotations
 
+import math
 import re
 from functools import cache
 from pathlib import Path
@@ -97,10 +98,10 @@ def resolve_values(
     def apply(layer: dict, where: str) -> None:
         for k, v in layer.items():
             k = k.upper()
-            if k in COMMON_COLORS or (isinstance(v, str) and v.startswith("#")):
-                if k not in COMMON_COLORS:
-                    raise MetaError(f"{where}: unknown color '{k}'")
-                colors[k] = str(v).upper()
+            if k in COMMON_COLORS:
+                if not isinstance(v, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+                    raise MetaError(f"{where}: {k} needs a #RRGGBB colour")
+                colors[k] = v.upper()
                 continue
             if k == "QUALITY" and isinstance(v, str):
                 if v not in PROFILES:
@@ -109,11 +110,18 @@ def resolve_values(
             if k not in vals:
                 raise MetaError(f"{where}: '{shader.id}' has no parameter '{k}'")
             typ = vals[k][0]
-            if isinstance(v, bool):
-                v = int(v)
+            if type(v) not in (int, float) and not (typ == "bool" and type(v) is bool):
+                raise MetaError(f"{where}: {k} needs a {'boolean' if typ == 'bool' else 'number'}")
             lo, hi = _bounds(shader, k)
-            if not (lo <= float(v) <= hi):
+            # Check bounds before converting arbitrary TOML integers to floats.
+            if isinstance(v, float) and not math.isfinite(v):
+                raise MetaError(f"{where}: {k} must be finite")
+            if not lo <= v <= hi:
                 raise MetaError(f"{where}: {k}={v} outside [{lo}, {hi}]")
+            if typ == "bool" and v not in (0, 1):
+                raise MetaError(f"{where}: {k} needs true/false or 0/1")
+            if typ == "int" and v != int(v):
+                raise MetaError(f"{where}: {k} needs a whole number")
             vals[k] = (typ, v)
 
     apply(shader.preset_values(preset), f"preset {preset}")

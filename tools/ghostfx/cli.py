@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import BadZipFile
 
 from . import __version__, build, ghostty, meta, presets, state
 from .meta import CATEGORIES, PROFILES, MetaError
@@ -74,8 +76,8 @@ def add_build_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--palette", help="palette name from themes/ (see `ghostfx palettes`)")
     p.add_argument("--quality", choices=list(PROFILES), help="performance profile: eco | balanced | ultra")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a parameter, e.g. --set intensity=0.4 --set primary=#ff00aa")
-    p.add_argument("--reduced-motion", action="store_true", help="slow all motion to 20%%")
-    p.add_argument("--reduced-flash", action="store_true", help="attenuate flashes and strobing")
+    p.add_argument("--reduced-motion", action="store_true", help="scale the shared time helper to 20%%")
+    p.add_argument("--reduced-flash", action="store_true", help="scale the shared flash helper to 20%%")
     p.add_argument("--high-readability", action="store_true", help="maximum text protection, lower intensity")
     p.add_argument("--no-distort", action="store_true", help="never move or warp the terminal text")
     p.add_argument("--legacy", action="store_true", help="build for Ghostty 1.2 (no colour/focus uniforms)")
@@ -85,15 +87,16 @@ def add_build_opts(p: argparse.ArgumentParser) -> None:
 def _coerce(v: str):
     lv = v.lower()
     if lv in ("true", "yes", "on"):
-        return 1
+        return True
     if lv in ("false", "no", "off"):
-        return 0
-    if v.startswith("#"):
-        return v
+        return False
     try:
-        return float(v) if "." in v else int(v)
+        return int(v)
     except ValueError:
-        return v
+        try:
+            return float(v)
+        except ValueError:
+            return v
 
 
 def detect_colorspace(cfg_text: str) -> int:
@@ -108,14 +111,16 @@ def detect_colorspace(cfg_text: str) -> int:
     return 1 if m == "native" else 2
 
 
-def resolve_build(args, shader_id: str | None = None):
+def resolve_build(args, shader_id: str | None = None, *, standalone: bool = False, config_text: str | None = None):
     """Return (shader, preset_name, overrides, palette, legacy)."""
     preset_name = getattr(args, "preset", "balanced") or "balanced"
     overrides: dict = {}
     palette = None
     pf = None
-    if preset_name.endswith(".toml") or preset_name in presets.user_presets():
-        pf = presets.load_preset_file(Path(preset_name)) if preset_name.endswith(".toml") else presets.user_presets()[preset_name]
+    explicit = preset_name.endswith(".toml")
+    user = {} if explicit or standalone else presets.user_presets()
+    if explicit or preset_name in user:
+        pf = presets.load_preset_file(Path(preset_name).expanduser()) if explicit else user[preset_name]
         shader_id = shader_id or pf.shader
         if pf.shader != shader_id:
             raise CliError(f"preset '{preset_name}' is for '{pf.shader}', not '{shader_id}'")
@@ -126,6 +131,8 @@ def resolve_build(args, shader_id: str | None = None):
     if not shader_id:
         raise CliError("no shader given")
     shader = meta.find(shader_id)
+    if standalone and pf is not None:
+        build.resolve_values(shader, preset_name, pf.overrides, palette)
     if getattr(args, "palette", None):
         palette = presets.load_palette(args.palette)
     if getattr(args, "quality", None):
@@ -148,9 +155,11 @@ def resolve_build(args, shader_id: str | None = None):
     cs = getattr(args, "colorspace", None)
     if cs:
         overrides["COLORSPACE"] = {"auto": 0, "native": 1, "linear": 2}[cs]
-    elif "COLORSPACE" not in overrides:
-        cfg = ghostty_config_path()
-        overrides["COLORSPACE"] = detect_colorspace(cfg.read_text(encoding="utf-8") if cfg.exists() else "")
+    elif not standalone and "COLORSPACE" not in overrides:
+        if config_text is None:
+            cfg = _config_path(args)
+            config_text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+        overrides["COLORSPACE"] = detect_colorspace(config_text)
     if preset_name not in shader.presets:
         raise CliError(f"'{shader.id}' has no preset '{preset_name}' (available: {', '.join(shader.presets)})")
     return shader, preset_name, overrides, palette, bool(getattr(args, "legacy", False))
@@ -245,30 +254,46 @@ def cmd_info(args) -> int:
     return 0
 
 
-def _install(args, shader_id: str | None) -> tuple[meta.Shader, Path, str, dict]:
-    shader, preset_name, overrides, palette, legacy = resolve_build(args, shader_id)
+def _prepare_install(args, shader_id: str | None, *, config_text: str | None = None, applied: bool = False):
+    shader, preset_name, overrides, palette, legacy = resolve_build(args, shader_id, config_text=config_text)
     src = build.build_shader(shader, preset_name, overrides, palette, legacy)
-    dest_dir = installed_shader_dir()
-    dest = dest_dir / f"{shader.id}.glsl"
-    if dest.exists() and not dest.read_text(encoding="utf-8", errors="replace").startswith(GENERATED_MARK) and not getattr(args, "force", False):
-        raise CliError(f"{dest} exists and was not written by GhostFX; refusing to overwrite (use --force)")
+    if applied:
+        dest = ghostty.applied_shader_path(shader.id, src.encode("utf-8"))
+    else:
+        dest = installed_shader_dir() / f"{shader.id}.glsl"
+        if (dest.exists() and not dest.read_text(encoding="utf-8", errors="replace").startswith(GENERATED_MARK)
+                and not getattr(args, "force", False)):
+            raise CliError(f"{dest} exists and was not written by GhostFX; refusing to overwrite (use --force)")
     if getattr(args, "validate", True):
         from .validate import validate_source
 
         rep = validate_source(src, shader.id, webgl=False)
         if not rep.ok:
             raise CliError(f"built shader failed validation:\n{json.dumps(rep.to_json(), indent=2)}")
-    if not args.dry_run:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        ghostty.atomic_write(dest, src)
-        st = state.load()
-        st["installed"][shader.id] = {"path": str(dest), "preset": preset_name, "overrides": overrides, "legacy": legacy, "version": __version__}
-        state.save(st)
-    return shader, dest, preset_name, overrides
+    return shader, dest, preset_name, overrides, legacy, src
+
+
+def _publish_install(prepared) -> None:
+    _, dest, _, _, _, src = prepared
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ghostty.atomic_write(dest, src)
+
+
+def _record_install(prepared, *, current: bool = False) -> None:
+    shader, dest, preset_name, overrides, legacy, _ = prepared
+    st = state.load()
+    st["installed"][shader.id] = {"path": str(dest), "preset": preset_name, "overrides": overrides, "legacy": legacy, "version": __version__}
+    if current:
+        st["current"] = shader.id
+    state.save(st)
 
 
 def cmd_install(args) -> int:
-    shader, dest, preset_name, _ = _install(args, args.id)
+    prepared = _prepare_install(args, args.id)
+    shader, dest, preset_name, *_ = prepared
+    if not args.dry_run:
+        _publish_install(prepared)
+        _record_install(prepared)
     emit(args, {"id": shader.id, "path": str(dest), "preset": preset_name, "dry_run": args.dry_run},
          lambda: ok_line(f"{'would install' if args.dry_run else 'installed'} {shader.id} ({preset_name}) → {dest}"))
     return 0
@@ -281,19 +306,33 @@ def _config_path(args) -> Path:
 def cmd_apply(args) -> int:
     cfg = _config_path(args)
     if ghostty.is_nix_managed(cfg):
-        print(ghostty.home_manager_snippet(args.id or "?", args.preset))
+        config_text = ghostty.config_snapshot(cfg.resolve()).text()
+        shader, preset, overrides, palette, legacy = resolve_build(args, args.id, config_text=config_text)
+        values, colors = build.resolve_values(shader, preset, overrides, palette)
+        colorspace = ("auto", "native", "linear")[int(values.pop("COLORSPACE")[1])]
+        settings = {key: str(value) for key, (_, value) in values.items()}
+        settings.update(colors)
+        print(ghostty.home_manager_snippet(
+            shader.id, preset, colorspace=colorspace, settings=settings,
+            legacy=legacy, animation=args.animation,
+        ))
         warn_line(f"{cfg} is managed by Nix/Home Manager; not editing it")
         return 3
-    shader, dest, preset_name, _ = _install(args, args.id)
-    text = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+    snapshot = ghostty.config_snapshot(cfg)
+    text = snapshot.text()
+    prepared = _prepare_install(args, args.id, config_text=text, applied=True)
+    shader, dest, preset_name, _, _, source = prepared
     new = ghostty.plan_apply(text, [str(dest)], args.animation, replace_foreign=args.replace, chain=args.chain)
     if args.dry_run:
         emit(args, {"config": str(cfg), "new_config": new, "dry_run": True}, lambda: print(new))
         return 0
-    b = ghostty.write_config(cfg, new)
-    st = state.load()
-    st["current"] = shader.id
-    state.save(st)
+    # Only publish after conflict/managed-block preflight; a refused apply
+    # must not rewrite even an already active generated shader on disk.
+    b = ghostty.write_config(
+        cfg, new, expected=snapshot,
+        before_write=lambda: ghostty.publish_applied_shader(dest, source.encode("utf-8")),
+    )
+    _record_install(prepared, current=True)
     msg = ghostty.reload_ghostty() if not args.no_reload else "not reloading (--no-reload)"
 
     def human():
@@ -326,7 +365,7 @@ def cmd_export(args) -> int:
 def cmd_current(args) -> int:
     cfg = _config_path(args)
     st = ghostty.read_state(cfg)
-    cur = state.load().get("current") if st.managed_shaders else None
+    cur = ghostty.managed_shader_id(st.managed_shaders[0]) if len(st.managed_shaders) == 1 else None
     data = {"config": str(cfg), "ghostfx": st.managed_shaders, "current": cur, "other_shaders": st.foreign_shaders,
             "disabled_by_ghostfx": st.disabled_shaders, "animation": st.animation, "nix_managed": st.nix_managed}
 
@@ -350,7 +389,8 @@ def cmd_disable(args) -> int:
     if not cfg.exists():
         info_line("no Ghostty config; nothing to disable")
         return 0
-    text = cfg.read_text(encoding="utf-8")
+    snapshot = ghostty.config_snapshot(cfg)
+    text = snapshot.text()
     new = ghostty.plan_disable(text, restore=args.restore)
     if new == text:
         info_line("nothing to change")
@@ -358,7 +398,7 @@ def cmd_disable(args) -> int:
     if args.dry_run:
         print(new)
         return 0
-    b = ghostty.write_config(cfg, new)
+    b = ghostty.write_config(cfg, new, expected=snapshot)
     st = state.load()
     st["current"] = None
     state.save(st)
@@ -368,25 +408,28 @@ def cmd_disable(args) -> int:
 
 
 def cmd_uninstall(args) -> int:
+    if not re.fullmatch(r"[a-z0-9-]+", args.id):
+        raise CliError("uninstall requires a shader ID")
     st = state.load()
     entry = st["installed"].get(args.id)
-    path = Path(entry["path"]) if entry else installed_shader_dir() / f"{args.id}.glsl"
-    if not path.exists():
+    path = installed_shader_dir() / f"{args.id}.glsl"
+    cfg_state = ghostty.read_state(_config_path(args))
+    if any(ghostty.managed_shader_id(value) == args.id for value in cfg_state.managed_shaders):
+        raise CliError(f"{args.id} is currently applied; run `ghostfx disable` first")
+    if not entry and not path.exists():
         info_line(f"{args.id} is not installed")
         return 0
-    cfg_state = ghostty.read_state(_config_path(args))
-    if str(path) in cfg_state.managed_shaders:
-        raise CliError(f"{args.id} is currently applied; run `ghostfx disable` first")
-    if not path.read_text(encoding="utf-8", errors="replace").startswith(GENERATED_MARK):
+    if path.exists() and not path.read_text(encoding="utf-8", errors="replace").startswith(GENERATED_MARK):
         raise CliError(f"{path} was not written by GhostFX; not removing it")
-    if not confirm(f"Remove {path}?", args):
+    label = str(path) if path.exists() else args.id
+    if not confirm(f"Uninstall {label}?", args):
         warn_line("not removed (pass --yes to confirm non-interactively)")
         return 1
     if not args.dry_run:
-        path.unlink()
+        path.unlink(missing_ok=True)
         st["installed"].pop(args.id, None)
         state.save(st)
-    ok_line(f"removed {path}")
+    ok_line(f"{'would uninstall' if args.dry_run else 'uninstalled'} {label}; retained builds remain available for rollback")
     return 0
 
 
@@ -529,7 +572,10 @@ def cmd_rollback(args) -> int:
         bs = ghostty.list_backups()
         emit(args, [str(b) for b in bs], lambda: print("\n".join(str(b) for b in bs) or "no backups"))
         return 0
-    src, target = ghostty.rollback(Path(args.backup) if args.backup else None, dry_run=args.dry_run)
+    src, target = ghostty.rollback(
+        Path(args.backup) if args.backup else None, dry_run=args.dry_run,
+        config_path=Path(args.config) if args.config else None,
+    )
     ok_line(f"{'would restore' if args.dry_run else 'restored'} {target} from {src}")
     if not args.dry_run and not args.no_reload:
         info_line(ghostty.reload_ghostty())
@@ -647,13 +693,193 @@ def cmd_preview(args) -> int:
     return 0
 
 
+def cmd_studio(args) -> int:
+    """Reproduce a shader from explicit inputs without consulting desktop settings."""
+    shader, base, overrides, palette, legacy = resolve_build(args, args.id, standalone=True)
+    source = build.build_shader(shader, base, overrides, palette, legacy=legacy)
+    if args.proof_time is not None and not args.proof:
+        raise CliError("--proof-time requires --proof")
+    if args.accessibility and (args.glsl or args.proof):
+        raise CliError("--accessibility is a source-only report and cannot be combined with --glsl or --proof")
+    if args.glsl and args.proof:
+        raise CliError("--glsl cannot be combined with --proof; use --json for the proof metadata")
+    if args.save_preset and (args.glsl or args.proof):
+        raise CliError("--save-preset cannot be combined with --glsl or --proof")
+    if args.save_preset and legacy:
+        raise CliError("preset TOML cannot encode --legacy; save the preset without it and select --legacy when rebuilding")
+    if args.editor and (args.glsl or args.proof or args.save_preset or legacy):
+        raise CliError("--editor cannot be combined with --glsl, --proof, --save-preset or --legacy")
+    if args.ghostty_bundle and (args.glsl or args.proof or args.save_preset or args.editor):
+        raise CliError("--ghostty-bundle cannot be combined with --glsl, --proof, --save-preset or --editor")
+    if args.glsl:
+        sys.stdout.write(source)
+        return 0
+    values, colors = build.resolve_values(shader, base, overrides, palette)
+    parameters = {}
+    for key, (kind, value) in values.items():
+        if key in meta.COMMON_PARAMS:
+            _, _, minimum, maximum, description = meta.COMMON_PARAMS[key]
+        else:
+            param = shader.params[key]
+            minimum, maximum, description = param.min, param.max, param.description
+        typed_value = {"bool": bool, "int": int, "float": float}[kind](value)
+        item = {
+            "type": kind, "value": typed_value, "min": minimum, "max": maximum,
+            "description": description,
+        }
+        if key == "QUALITY":
+            item["choices"] = PROFILES
+        if key == "COLORSPACE":
+            item["choices"] = {"auto": 0, "native": 1, "linear": 2}
+        parameters[key] = item
+    data = {
+        "schema": "ghostfx.studio/1",
+        "shader": shader.id, "preset": base, "legacy": legacy,
+        "glsl_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        "parameters": parameters, "colors": colors,
+        "shader_declarations": {"animated": shader.animated, "flashing": shader.flashing,
+                                "distorts_text": shader.distorts_text},
+    }
+
+    if args.accessibility:
+        from .studio import accessibility_review
+
+        data["accessibility"] = accessibility_review(shader, parameters, colors)
+
+    if args.save_preset:
+        from .studio import save_resolved_preset
+
+        try:
+            data["saved_preset"] = save_resolved_preset(
+                Path(args.save_preset).expanduser(), shader, base, values, colors, source,
+            )
+        except (OSError, ValueError) as exc:
+            raise CliError(f"could not save Studio preset: {exc}") from exc
+
+    if args.editor:
+        from .editor import save_editor
+
+        try:
+            data["editor"] = save_editor(Path(args.editor).expanduser(), data)
+        except (OSError, ValueError) as exc:
+            raise CliError(f"could not save Studio editor: {exc}") from exc
+
+    if args.ghostty_bundle:
+        from .studio import save_ghostty_bundle
+
+        try:
+            data["ghostty_bundle"] = save_ghostty_bundle(
+                Path(args.ghostty_bundle).expanduser(), source, shader=shader.id, legacy=legacy,
+            )
+        except (OSError, ValueError) as exc:
+            raise CliError(f"could not save Ghostty bundle: {exc}") from exc
+
+    if args.proof:
+        from .studio import render_proof
+
+        try:
+            moment = args.proof_time if args.proof_time is not None else 1.0
+            data["visual_proof"] = render_proof(Path(args.proof), source, time=moment,
+                                                linear=parameters["COLORSPACE"]["value"] != 1)
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            raise CliError(f"could not create Studio proof: {exc}") from exc
+
+    def human() -> None:
+        print(f"{shader.name} ({shader.id}) · {base}" + (" · legacy" if legacy else ""))
+        for name, parameter in parameters.items():
+            print(f"  {name:<20} {str(parameter['value']):<8} ({parameter['type']})")
+        print("  Palette:", ", ".join(f"{key}={value}" for key, value in colors.items()))
+        print(f"  GLSL SHA-256: {data['glsl_sha256']}")
+        if args.proof:
+            proof = data["visual_proof"]
+            print(f"  Wrote {proof['output']} ({proof['renderer']}, t={proof['time_seconds']:g}s)")
+            print("  Synthetic fixture, software render only; no Ghostty session or config changes.")
+        elif args.ghostty_bundle:
+            print(f"Wrote {data['ghostty_bundle']['output']} (exact GLSL and a standalone Ghostty config).")
+            print("No Ghostty session was opened and no preset was applied.")
+        elif args.editor:
+            print(f"  Wrote {data['editor']['output']} (offline palette editor, no shader rendering).")
+            print("  No preset was installed or applied.")
+        elif args.save_preset:
+            print(f"  Wrote {data['saved_preset']['output']} (exact rebuild verified).")
+            print("  No preset was installed or applied.")
+        else:
+            print("  Source preview only; no shader execution or Ghostty changes.")
+
+        if args.accessibility:
+            report = data["accessibility"]
+            pair = report["palette_comparison"]
+            print(f"  Literal palette contrast: {pair['ratio']:.4g}:1 (reference {pair['reference_ratio']:g}:1, not measured glyph contrast)")
+            if report["authored_time_inputs"]:
+                print("  Direct time/frame inputs:", ", ".join(report["authored_time_inputs"]))
+            for finding in report["findings"]:
+                print(f"  Advisory: {finding['message']}")
+            print("  " + report["limitation"])
+
+    emit(args, data, human)
+    return 0
+
+
+def cmd_studio_compare(args) -> int:
+    from .comparison import compare_presets, save_comparison
+
+    try:
+        data = compare_presets(Path(args.before).expanduser(), Path(args.after).expanduser())
+        if args.html:
+            save_comparison(Path(args.html).expanduser(), data)
+    except (OSError, ValueError) as exc:
+        raise CliError(f"could not compare Studio presets: {exc}") from exc
+
+    def human() -> None:
+        print(f"{data['shader']}: {data['before']['base']} → {data['after']['base']}")
+        print("Generated GLSL " + ("is identical" if data["same_glsl"] else "differs"))
+        for row in data["changed_controls"] + data["changed_colors"]:
+            print(f"  {row['name']}: {row['before']} → {row['after']}")
+        if not data["changed_controls"] and not data["changed_colors"]:
+            print("  No resolved values changed.")
+        for label in ("before", "after"):
+            ratio = data[label]["accessibility"]["palette_comparison"]["ratio"]
+            print(f"  {label.title()} literal palette contrast: {ratio:g}:1")
+        if args.html:
+            print(f"  Wrote {args.html} (no preset was applied).")
+        print(data["limitation"])
+
+    emit(args, data, human)
+    return 0
+
+
+def cmd_studio_verify_bundle(args) -> int:
+    from .studio import verify_ghostty_bundle
+
+    try:
+        data = verify_ghostty_bundle(Path(args.bundle).expanduser(), args.sha256)
+    except (OSError, ValueError, BadZipFile) as exc:
+        raise CliError(f"could not verify Ghostty bundle: {exc}") from exc
+
+    emit(args, data, lambda: ok_line(f"Verified {data['shader']} bundle against SHA-256 {data['sha256']}"))
+    return 0
+
+
 def cmd_benchmark(args) -> int:
     from .render import Renderer
+
+    if args.frames < 1:
+        raise CliError("--frames must be positive")
+    if args.report_format and args.frames < 20:
+        raise CliError("--report-format needs at least 20 measured frames")
 
     ids = [s.id for s in meta.load_all()] if args.all else args.ids
     if not ids:
         raise CliError("give shader ids or --all")
-    sizes = [tuple(int(x) for x in s.split("x")) for s in args.sizes.split(",")]
+    sizes = []
+    for size in args.sizes.split(","):
+        try:
+            w, h = map(int, size.split("x"))
+            if w < 1 or h < 1:
+                raise ValueError
+        except ValueError as e:
+            raise CliError(f"invalid benchmark size {size!r}; use positive WIDTHxHEIGHT") from e
+        sizes.append((w, h))
     results = {}
     for sid in ids:
         s = meta.find(sid)
@@ -661,15 +887,59 @@ def cmd_benchmark(args) -> int:
         results[sid] = {}
         for (w, h) in sizes:
             r = Renderer(src, w, h)
-            res = r.benchmark(frames=args.frames)
-            r.release()
+            try:
+                res = r.benchmark(frames=args.frames)
+            finally:
+                r.release()
             results[sid][f"{w}x{h}"] = res
             if not args.json:
                 print(f"{sid:<26} {w}x{h:<6} gpu {res['gpu_ms_median']:8.3f} ms (p95 {res['gpu_ms_p95']:.3f})  [{res['renderer']}]", flush=True)
+    if args.report_format:
+        from .performance import METHOD, P95_METHOD
+
+        first = next(row for cases in results.values() for row in cases.values())
+        results = {
+            "schema_version": 1, "method": METHOD, "p95_method": P95_METHOD,
+            "backend": "EGL" if os.environ.get("GHOSTFX_GL_BACKEND") == "egl" else "ModernGL-default",
+            **{key: first[key] for key in ("renderer", "gl_vendor", "gl_version")},
+            "preset": args.preset, "quality_override": args.quality,
+            "warmup_frames": 5, "measured_frames": args.frames, "shaders": results,
+        }
     if args.json:
         print(json.dumps(results, indent=2))
     if args.save:
         Path(args.save).write_text(json.dumps(results, indent=2) + "\n")
+    return 0
+
+
+def cmd_performance(args) -> int:
+    from .performance import report
+
+    if args.top < 0:
+        raise CliError("--top must be nonnegative")
+    try:
+        data = report(Path(args.dataset), fps=args.fps, resolution=args.resolution,
+                      preset=args.preset, quality=args.quality)
+    except (OSError, ValueError) as e:
+        raise CliError(str(e)) from e
+    if args.json:
+        print(json.dumps(data, indent=2, allow_nan=False))
+        return 0
+
+    measure = data["measurement"]
+    print(f'{measure["renderer"]} | {measure["backend"]} | {measure["gl_version"]}')
+    print(f'Preset: {measure["preset"]}; quality: {measure["quality_override"] or "preset-default"}; '
+          f'{measure["measured_frames"]} measured frames per case')
+    print(f'{data["case_count"]} measured cases across {data["shader_count"]} shaders; '
+          f'{args.fps:g} FPS budget = {data["frame_budget_ms"]:.3f} ms')
+    print(data["limitation"])
+    for resolution, section in data["per_resolution"].items():
+        counts = ", ".join(f"{label}={n}" for label, n in section["classification_counts"].items())
+        print(f"{resolution}: {counts}")
+    print("Highest measured p95 by shader (not maximum individual frame time):")
+    for row in data["worst_measured_p95_by_shader"][:args.top]:
+        print(f'  {row["shader"]:<26} {row["resolution"]:<11} {row["p95_ms"]:7.3f} ms '
+              f'({row["budget_percent"]:.1f}%)  {row["class"]}')
     return 0
 
 
@@ -791,6 +1061,30 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--height", type=int, default=720)
     s.add_argument("--terminal", help="PNG to use as the terminal frame")
     s.set_defaults(fn=cmd_preview)
+    s = sub.add_parser("studio", help="inspect controls or create an offline proof PNG without opening Ghostty")
+    s.add_argument("id", nargs="?", help="shader ID; may be omitted with an explicit preset TOML")
+    view = s.add_mutually_exclusive_group()
+    view.add_argument("--json", action="store_true", help="versioned machine-readable configuration")
+    view.add_argument("--glsl", action="store_true", help="emit standalone GLSL to stdout")
+    s.add_argument("--accessibility", action="store_true", help="review resolved controls, literal palette and authored time inputs without rendering")
+    s.add_argument("--proof", metavar="PNG", help="write a software-rendered side-by-side proof to a new PNG")
+    s.add_argument("--ghostty-bundle", metavar="ZIP", help="save exact GLSL, portable Ghostty config and hashes in a new ZIP")
+    s.add_argument("--editor", metavar="HTML", help="write a standalone offline palette editor with typed TOML export")
+    s.add_argument("--save-preset", metavar="TOML", help="save resolved controls to a new standalone preset")
+    s.add_argument("--proof-time", type=float, metavar="SECONDS", help="fixed preview time, 0 to 60 (default 1.0)")
+    add_build_opts(s)
+    s.set_defaults(fn=cmd_studio)
+    s = sub.add_parser("studio-compare", help="compare two explicit Studio preset files without applying them")
+    s.add_argument("before", help="baseline preset TOML")
+    s.add_argument("after", help="candidate preset TOML for the same shader")
+    s.add_argument("--json", action="store_true", help="emit a versioned path-free comparison")
+    s.add_argument("--html", help="write a new standalone palette comparison HTML")
+    s.set_defaults(fn=cmd_studio_compare)
+    s = sub.add_parser("studio-verify-bundle", help="verify a Ghostty ZIP against an explicit SHA-256 without extracting it")
+    s.add_argument("bundle", help="path to the exported ZIP")
+    s.add_argument("--sha256", required=True, help="trusted SHA-256 saved separately when exporting")
+    s.add_argument("--json", action="store_true", help="emit a path-free verification result")
+    s.set_defaults(fn=cmd_studio_verify_bundle)
     for name, fn, hlp in (("install", cmd_install, "build a shader into ~/.config/ghostty/ghostfx/shaders"), ("apply", cmd_apply, "install and activate a shader in Ghostty")):
         s = sub.add_parser(name, parents=[common], help=hlp)
         s.add_argument("id", nargs="?")
@@ -891,7 +1185,16 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--preset", default="balanced")
     s.add_argument("--quality", choices=list(PROFILES))
     s.add_argument("--save")
+    s.add_argument("--report-format", action="store_true", help="include metadata for the performance report")
     s.set_defaults(fn=cmd_benchmark)
+    s = sub.add_parser("performance", parents=[common], help="classify saved offscreen GPU measurements")
+    s.add_argument("dataset", help="version-1 benchmark dataset JSON")
+    s.add_argument("--fps", type=float, default=60, help="target frame budget, not achieved FPS")
+    s.add_argument("--resolution", help="classify only the exact measured WIDTHxHEIGHT")
+    s.add_argument("--preset", help="require this exact measured preset")
+    s.add_argument("--quality", choices=["preset-default", *PROFILES], help="require this measured quality override")
+    s.add_argument("--top", type=int, default=10, help="number of worst shader rows in the text report")
+    s.set_defaults(fn=cmd_performance)
     s = sub.add_parser("doctor", parents=[common], help="check the environment")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("update", parents=[common], help="update GhostFX")
